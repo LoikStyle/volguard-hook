@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>VolGuard · Live Adaptive Fee Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.2/dist/ethers.umd.min.js"></script>
+<style>
+  :root { --bg:#0b0e14; --card:#151a23; --accent:#4ade80; --warn:#f87171; --txt:#e6edf3; --mut:#8b949e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+         background:var(--bg); color:var(--txt); }
+  header { padding:28px 24px 8px; }
+  h1 { margin:0; font-size:24px; } h1 span { color:var(--accent); }
+  .sub { color:var(--mut); margin-top:6px; font-size:14px; }
+  .wrap { max-width:880px; margin:0 auto; padding:16px 24px 48px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:14px; margin-top:18px; }
+  .card { background:var(--card); border:1px solid #232b36; border-radius:14px; padding:18px; }
+  .card h3 { margin:0 0 10px; font-size:13px; color:var(--mut); font-weight:600; text-transform:uppercase; letter-spacing:.05em; }
+  .fee { font-size:34px; font-weight:700; }
+  .calm { color:var(--accent); } .hot { color:var(--warn); }
+  .bar { height:8px; border-radius:6px; background:#222b38; overflow:hidden; margin-top:10px; }
+  .bar > i { display:block; height:100%; background:linear-gradient(90deg,var(--accent),var(--warn)); }
+  table { width:100%; border-collapse:collapse; margin-top:8px; font-size:13px; }
+  th,td { text-align:left; padding:8px 6px; border-bottom:1px solid #232b36; }
+  th { color:var(--mut); font-weight:600; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:20px; font-size:12px; background:#1f2630; color:var(--mut); }
+  code { color:var(--accent); }
+  .foot { color:var(--mut); font-size:12px; margin-top:18px; }
+  .err { color:var(--warn); }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap" style="padding-bottom:0">
+    <h1>🛡️ <span>VolGuard</span> — Live Adaptive Fee</h1>
+    <div class="sub">Uniswap V4 dynamic-fee hook on X Layer. Fees rise with swap size & volatility to protect LPs from MEV.</div>
+  </div>
+</header>
+
+<div class="wrap">
+  <div id="status" class="pill">connecting…</div>
+
+  <div class="grid" id="quotes"></div>
+
+  <div class="card" style="margin-top:18px">
+    <h3>Recent on-chain fee adjustments (FeeAdjusted events)</h3>
+    <table id="events"><thead><tr>
+      <th>Block</th><th>Total fee</th><th>Volatility part</th><th>Size part</th><th>Price move (bip)</th>
+    </tr></thead><tbody><tr><td colspan="5" class="sub">loading…</td></tr></tbody></table>
+  </div>
+
+  <div class="foot">
+    Hook <code id="hookAddr"></code> · Pool currencies <code id="curs"></code> · RPC <code id="rpcShown"></code><br/>
+    Read-only — no wallet required. Fees shown in % (1% = 10,000 pips).
+  </div>
+</div>
+
+<script>
+// ─────────────────────────────────────────────────────────────────────────
+// CONFIG — fill these in after deployment (printed by DeployVolGuard script)
+// ─────────────────────────────────────────────────────────────────────────
+const CONFIG = {
+  rpc:        "https://testrpc.xlayer.tech",        // X Layer testnet (1952) | mainnet: https://rpc.xlayer.tech
+  hook:       "0x2CbB4Bb74b90e9461f1C9B9f49745f2CE26c8080",
+  currency0:  "0x874554329C1165801956f7Db9d25ABcdaC116624",
+  currency1:  "0xb4563731B26fAf2CC0CDfA9A5A706978A177D630",
+  fee:        0x800000,                              // DYNAMIC_FEE_FLAG
+  tickSpacing: 60,
+};
+
+const HOOK_ABI = [
+  "function quoteFee((address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key, uint256 swapAmount) view returns (uint24)",
+  "function MAX_FEE() view returns (uint24)",
+  "event FeeAdjusted(bytes32 indexed poolId, uint24 totalFee, uint24 volatilityFee, uint24 sizeFee, uint256 deviationBips, uint256 swapAmount)"
+];
+
+const pips = (v) => (Number(v) / 10000).toFixed(3) + "%";
+const SIZES = [
+  { label: "Small trade (1)",  amt: 1n },
+  { label: "Medium (10)",      amt: 10n },
+  { label: "Large (40)",       amt: 40n },
+  { label: "Whale (100)",      amt: 100n },
+];
+
+async function main() {
+  const statusEl = document.getElementById("status");
+  document.getElementById("hookAddr").textContent = CONFIG.hook;
+  document.getElementById("curs").textContent = CONFIG.currency0 + " / " + CONFIG.currency1;
+  document.getElementById("rpcShown").textContent = CONFIG.rpc;
+
+  if (CONFIG.hook.startsWith("0xYOUR")) {
+    statusEl.className = "pill err";
+    statusEl.textContent = "⚠ Edit CONFIG in index.html with the deployed addresses first.";
+    return;
+  }
+
+  const provider = new ethers.JsonRpcProvider(CONFIG.rpc);
+  const hook = new ethers.Contract(CONFIG.hook, HOOK_ABI, provider);
+  const key = { currency0: CONFIG.currency0, currency1: CONFIG.currency1,
+                fee: CONFIG.fee, tickSpacing: CONFIG.tickSpacing, hooks: CONFIG.hook };
+
+  async function refreshQuotes() {
+    const maxFee = Number(await hook.MAX_FEE());
+    const box = document.getElementById("quotes");
+    box.innerHTML = "";
+    for (const s of SIZES) {
+      let fee;
+      try { fee = Number(await hook.quoteFee(key, s.amt * 10n ** 18n)); }
+      catch (e) { fee = null; }
+      const pct = fee === null ? "—" : pips(fee);
+      const hot = fee !== null && fee > 8000;
+      const w = fee === null ? 0 : Math.min(100, (fee / maxFee) * 100);
+      box.insertAdjacentHTML("beforeend", `
+        <div class="card">
+          <h3>${s.label}</h3>
+          <div class="fee ${hot ? "hot" : "calm"}">${pct}</div>
+          <div class="bar"><i style="width:${w}%"></i></div>
+        </div>`);
+    }
+    document.getElementById("status").textContent = "live · chainId " + (await provider.getNetwork()).chainId;
+    document.getElementById("status").className = "pill";
+  }
+
+  async function refreshEvents() {
+    try {
+      const latest = await provider.getBlockNumber();
+      const from = latest > 5000 ? latest - 5000 : 0;
+      const logs = await hook.queryFilter(hook.filters.FeeAdjusted(), from, latest);
+      const tb = document.querySelector("#events tbody");
+      if (!logs.length) { tb.innerHTML = `<tr><td colspan="5" class="sub">no swaps yet</td></tr>`; return; }
+      tb.innerHTML = logs.slice(-12).reverse().map(l => `
+        <tr><td>${l.blockNumber}</td>
+            <td class="${Number(l.args.totalFee) > 8000 ? "hot" : "calm"}">${pips(l.args.totalFee)}</td>
+            <td>${pips(l.args.volatilityFee)}</td>
+            <td>${pips(l.args.sizeFee)}</td>
+            <td>${l.args.deviationBips}</td></tr>`).join("");
+    } catch (e) {
+      document.querySelector("#events tbody").innerHTML =
+        `<tr><td colspan="5" class="err">events unavailable: ${e.message}</td></tr>`;
+    }
+  }
+
+  await refreshQuotes();
+  await refreshEvents();
+  setInterval(refreshQuotes, 10000);
+  setInterval(refreshEvents, 15000);
+}
+main().catch(e => { document.getElementById("status").className="pill err";
+                    document.getElementById("status").textContent = "error: " + e.message; });
+</script>
+</body>
+</html>
